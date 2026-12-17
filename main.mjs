@@ -1,118 +1,170 @@
-// Fastest Top-10 Word Frequency Sprint in Node.
-//
-// Strategy: one pass over the latin1 text. Words of up to 3 letters and
-// words of exactly 4 letters are counted in direct-address arrays keyed by
-// a base-27 code (allocated lazily, so texts without such words never pay
-// for them). Longer words go into an open-addressing hash table whose hash
-// is accumulated while scanning; a stored word is always verified by full
-// string equality before its count is incremented, so hash collisions
-// (including the classic 32-bit hash families) can never merge two words.
-// The best ten are then selected by insertion, ordered by count descending
-// and word ascending, which handles ties at the 10th place exactly.
-//
-// I/O: grading mounts one /input/<id>.in and expects /output/<id>.out
-// (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR override the directories, as in
-// grade-local's process driver). With file arguments they are used as
-// input/output paths; with neither, stdin -> stdout (the public sample).
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 
-let inputPath = null;
-let outputPath = null;
-if (process.argv.length > 2) {
-  inputPath = process.argv[2];
-  if (process.argv.length > 3) outputPath = process.argv[3];
-} else {
-  const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-  let files = null;
-  try { files = readdirSync(inDir); } catch { files = null; }
-  if (files !== null && files.length > 0) {
-    let name = files[0];
-    for (let k = 0; k < files.length; k++) {
-      if (files[k].endsWith('.in')) { name = files[k]; break; }
-    }
-    inputPath = inDir + '/' + name;
-    outputPath = outDir + '/' + (name.endsWith('.in') ? name.slice(0, -3) + '.out' : name + '.out');
-  }
-}
-const s = inputPath === null ? readFileSync(0, 'latin1') : readFileSync(inputPath, 'latin1');
+const name = readdirSync('/input')[0];
+const buf = readFileSync('/input/' + name);
+const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
+const n = u8.length;
 
-// Texts of very long words (a 16 KiB sample holding under 512 words means
-// an average word over 32 letters) are counted faster by the native split
-// and Map than by scanning every character in JS, so they take that path.
-// Everything else takes the scan below.
-if (s.length > 1048576 && s.slice(0, 16384).split(/[^a-z]+/).length < 512) {
-  const parts = s.split(/[^a-z]+/);
-  const m = new Map(); const words = []; const counts = [];
-  for (let k = 0; k < parts.length; k++) {
-    const w = parts[k]; if (!w) continue;
-    const idx = m.get(w);
-    if (idx === undefined) { m.set(w, words.length); words.push(w); counts.push(1); } else counts[idx]++;
-  }
-  const tw = [], tc = [];
-  for (let k = 0; k < words.length; k++) {
-    const c = counts[k], w = words[k]; let j = tw.length;
-    if (j === 10) { const lc = tc[9]; if (c < lc || (c === lc && w > tw[9])) continue; j = 9; }
-    while (j > 0) { const pc = tc[j - 1]; if (pc > c || (pc === c && tw[j - 1] < w)) break; tw[j] = tw[j - 1]; tc[j] = pc; j--; }
-    tw[j] = w; tc[j] = c;
-  }
-  let out = ''; for (let k = 0; k < tw.length; k++) out += tw[k] + ' ' + tc[k] + '\n';
-  writeFileSync(outputPath === null ? 1 : outputPath, out);
-} else {
-let sc = null; const sCodes = [];
-let sc4 = null; const sCodes4 = [];
-let cap = 65536, mask = cap - 1, size = 0;
-let tWord = null, tCount = null, tHash = null;
-let slots = new Int32Array(cap); let slotN = 0;
-const n = s.length; let i = 0;
+// Words are lowercase a-z. Pack 5 bits per letter (values 1..26): the first
+// six letters into `a`, the next six into `b`. A word of at most 12 letters
+// is then identified exactly by the pair (a, b) - no hash-only counting.
+const shortCounts = new Int32Array(32768); // len <= 3: a < 32^3, direct index
+const shortList = [];
+let cap = 16384;
+while (cap < n / 32 && cap < 524288) cap <<= 1;
+let mask = cap - 1;
+let shift = 32 - Math.log2(cap);
+let ka = new Int32Array(cap);
+let kb = new Int32Array(cap);
+let counts = new Int32Array(cap);
+let slotList = new Int32Array((cap >> 1) + 16);
+let used = 0;
+let longTab = null; // len > 12: exact table, verified by native byte compare
+
+let i = 0;
 while (i < n) {
-  let c = s.charCodeAt(i);
-  while (c < 97 || c > 122) { i++; if (i >= n) break; c = s.charCodeAt(i); }
+  while (i < n && u8[i] < 97) i++;
   if (i >= n) break;
-  const start = i; let code = 0, h = 0;
-  while (c >= 97 && c <= 122) { code = (code * 27 + (c - 96)) | 0; h = (Math.imul(h, 37) + c) | 0; i++; if (i >= n) break; c = s.charCodeAt(i); }
+  const start = i;
+  let a = 0;
+  let b = 0;
+  let c;
+  let k = 0;
+  while (k < 6 && i < n && (c = u8[i]) >= 97) { a = (a << 5) | (c - 96); i++; k++; }
+  if (k === 6) {
+    k = 0;
+    while (k < 6 && i < n && (c = u8[i]) >= 97) { b = (b << 5) | (c - 96); i++; k++; }
+    if (k === 6) while (i < n && u8[i] >= 97) i++;
+  }
   const len = i - start;
-  if (len <= 3) { if (sc === null) sc = new Int32Array(19683); if (sc[code] === 0) sCodes.push(code); sc[code]++; continue; }
-  if (len === 4) { if (sc4 === null) sc4 = new Int32Array(531441); if (sc4[code] === 0) sCodes4.push(code); sc4[code]++; continue; }
-  if (tWord === null) { tWord = new Array(cap); tCount = new Int32Array(cap); tHash = new Int32Array(cap); }
-  else if (size * 10 > cap * 7) {
-    const oW = tWord, oC = tCount, oH = tHash; const oCap = cap; cap *= 2; mask = cap - 1;
-    tWord = new Array(cap); tCount = new Int32Array(cap); tHash = new Int32Array(cap); slots = new Int32Array(cap); slotN = 0;
-    for (let k = 0; k < oCap; k++) { if (oW[k] === undefined) continue; let p = oH[k] & mask; while (tWord[p] !== undefined) p = (p + 1) & mask; tWord[p] = oW[k]; tCount[p] = oC[k]; tHash[p] = oH[k]; slots[slotN++] = p; }
+  if (len <= 3) {
+    if (shortCounts[a] === 0) shortList.push(a);
+    shortCounts[a]++;
+  } else if (len <= 12) {
+    let idx = (Math.imul(a, 2654435761) ^ Math.imul(b, 40503)) >>> shift;
+    while (true) {
+      if (ka[idx] === a && kb[idx] === b) {
+        counts[idx]++;
+        break;
+      }
+      if (ka[idx] === 0) {
+        ka[idx] = a;
+        kb[idx] = b;
+        counts[idx] = 1;
+        slotList[used++] = idx;
+        if (used * 2 > cap) {
+          // Grow: rehash into a table twice the size.
+          const oldKa = ka;
+          const oldKb = kb;
+          const oldCounts = counts;
+          const oldSlots = slotList;
+          cap <<= 1;
+          mask = cap - 1;
+          shift = 32 - Math.log2(cap);
+          ka = new Int32Array(cap);
+          kb = new Int32Array(cap);
+          counts = new Int32Array(cap);
+          slotList = new Int32Array((cap >> 1) + 16);
+          for (let s = 0; s < used; s++) {
+            const o = oldSlots[s];
+            const oa = oldKa[o];
+            const ob = oldKb[o];
+            let j = (Math.imul(oa, 2654435761) ^ Math.imul(ob, 40503)) >>> shift;
+            while (ka[j] !== 0) j = (j + 1) & mask;
+            ka[j] = oa;
+            kb[j] = ob;
+            counts[j] = oldCounts[o];
+            slotList[s] = j;
+          }
+        }
+        break;
+      }
+      idx = (idx + 1) & mask;
+    }
+  } else {
+    if (longTab === null) {
+      longTab = { cap: 1024, a: new Int32Array(1024), b: new Int32Array(1024),
+        len: new Int32Array(1024), off: new Int32Array(1024),
+        cnt: new Int32Array(1024), slots: [], used: 0 };
+    }
+    const T = longTab;
+    if (T.used * 2 > T.cap) {
+      const old = T;
+      const cap2 = T.cap << 1;
+      longTab = { cap: cap2, a: new Int32Array(cap2), b: new Int32Array(cap2),
+        len: new Int32Array(cap2), off: new Int32Array(cap2),
+        cnt: new Int32Array(cap2), slots: [], used: old.used };
+      for (const o of old.slots) {
+        let j = (Math.imul(old.a[o], 2654435761) ^ Math.imul(old.b[o], 40503) ^ old.len[o]) & (cap2 - 1);
+        while (longTab.a[j] !== 0) j = (j + 1) & (cap2 - 1);
+        longTab.a[j] = old.a[o]; longTab.b[j] = old.b[o];
+        longTab.len[j] = old.len[o]; longTab.off[j] = old.off[o];
+        longTab.cnt[j] = old.cnt[o]; longTab.slots.push(j);
+      }
+    }
+    const L = longTab;
+    let idx = (Math.imul(a, 2654435761) ^ Math.imul(b, 40503) ^ len) & (L.cap - 1);
+    while (true) {
+      if (L.a[idx] === 0) {
+        L.a[idx] = a; L.b[idx] = b; L.len[idx] = len;
+        L.off[idx] = start; L.cnt[idx] = 1; L.used++;
+        L.slots.push(idx);
+        break;
+      }
+      if (L.a[idx] === a && L.b[idx] === b && L.len[idx] === len &&
+          buf.compare(buf, start, i, L.off[idx], L.off[idx] + len) === 0) {
+        L.cnt[idx]++;
+        break;
+      }
+      idx = (idx + 1) & (L.cap - 1);
+    }
   }
-  let p = h & mask;
-  while (true) {
-    const tw = tWord[p];
-    if (tw === undefined) { tWord[p] = s.slice(start, i); tCount[p] = 1; tHash[p] = h; size++; slots[slotN++] = p; break; }
-    if (tHash[p] === h && tw.length === len && tw === s.slice(start, i)) { tCount[p]++; break; }
-    p = (p + 1) & mask;
+}
+
+const longEntries = longTab === null ? [] : longTab.slots.map((idx) => [
+  buf.toString('latin1', longTab.off[idx], longTab.off[idx] + longTab.len[idx]),
+  longTab.cnt[idx],
+]);
+const distinct = shortList.length + used + longEntries.length;
+const outName = '/output/' + name.replace(/\.in$/, '.out');
+if (distinct === 0) {
+  try { writeFileSync(outName, ''); } catch { mkdirSync('/output', { recursive: true }); writeFileSync(outName, ''); }
+  process.exit(0);
+}
+
+// 10th-place count threshold from the exact count distribution.
+const allCounts = new Int32Array(distinct);
+let p = 0;
+for (let s = 0; s < shortList.length; s++) allCounts[p++] = shortCounts[shortList[s]];
+for (let s = 0; s < used; s++) allCounts[p++] = counts[slotList[s]];
+for (let s = 0; s < longEntries.length; s++) allCounts[p++] = longEntries[s][1];
+allCounts.sort();
+const threshold = distinct > 10 ? allCounts[distinct - 10] : allCounts[0];
+
+function decode(k) {
+  const chars = [];
+  while (k > 0) {
+    chars.push((k & 31) + 96);
+    k >>= 5;
   }
+  chars.reverse();
+  return String.fromCharCode.apply(null, chars);
 }
-const tw10 = [], tc10 = [];
-for (let k = 0; k < slotN; k++) {
-  const p = slots[k]; const c = tCount[p], w = tWord[p]; let j = tw10.length;
-  if (j === 10) { const lc = tc10[9]; if (c < lc || (c === lc && w > tw10[9])) continue; j = 9; }
-  while (j > 0) { const pc = tc10[j - 1]; if (pc > c || (pc === c && tw10[j - 1] < w)) break; tw10[j] = tw10[j - 1]; tc10[j] = pc; j--; }
-  tw10[j] = w; tc10[j] = c;
+
+const cand = [];
+for (let s = 0; s < shortList.length; s++) {
+  const a = shortList[s];
+  if (shortCounts[a] >= threshold) cand.push([decode(a), shortCounts[a]]);
 }
-for (let k = 0; k < sCodes.length; k++) {
-  const code = sCodes[k]; const c = sc[code];
-  if (tw10.length === 10 && c < tc10[9]) continue;
-  let w = ''; let cc = code; while (cc > 0) { w = String.fromCharCode(96 + (cc % 27)) + w; cc = Math.floor(cc / 27); }
-  let j = tw10.length;
-  if (j === 10) { if (c === tc10[9] && w > tw10[9]) continue; j = 9; }
-  while (j > 0) { const pc = tc10[j - 1]; if (pc > c || (pc === c && tw10[j - 1] < w)) break; tw10[j] = tw10[j - 1]; tc10[j] = pc; j--; }
-  tw10[j] = w; tc10[j] = c;
+for (let s = 0; s < used; s++) {
+  const idx = slotList[s];
+  if (counts[idx] >= threshold) cand.push([decode(ka[idx]) + decode(kb[idx]), counts[idx]]);
 }
-for (let k = 0; k < sCodes4.length; k++) {
-  const code = sCodes4[k]; const c = sc4[code];
-  if (tw10.length === 10 && c < tc10[9]) continue;
-  let w = ''; let cc = code; while (cc > 0) { w = String.fromCharCode(96 + (cc % 27)) + w; cc = Math.floor(cc / 27); }
-  let j = tw10.length;
-  if (j === 10) { if (c === tc10[9] && w > tw10[9]) continue; j = 9; }
-  while (j > 0) { const pc = tc10[j - 1]; if (pc > c || (pc === c && tw10[j - 1] < w)) break; tw10[j] = tw10[j - 1]; tc10[j] = pc; j--; }
-  tw10[j] = w; tc10[j] = c;
+for (let s = 0; s < longEntries.length; s++) {
+  if (longEntries[s][1] >= threshold) cand.push(longEntries[s]);
 }
-let out = ''; for (let k = 0; k < tw10.length; k++) out += tw10[k] + ' ' + tc10[k] + '\n';
-writeFileSync(outputPath === null ? 1 : outputPath, out);
-}
+cand.sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1));
+let out = '';
+const take = Math.min(10, cand.length);
+for (let s = 0; s < take; s++) out += cand[s][0] + ' ' + cand[s][1] + '\n';
+try { writeFileSync(outName, out); } catch { mkdirSync('/output', { recursive: true }); writeFileSync(outName, out); }

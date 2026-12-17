@@ -4,27 +4,27 @@
 [![rank](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/Vins1206/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/rank.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
 [![reward](https://make.fun/badge/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/Vins1206/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636/reward.svg)](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636)
 
-Entry for the make.fun bounty
-[u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636](https://make.fun/bounty/u-bryanphan-fastest-top-10-word-frequency-sprint-in-b36d0636):
-find the ten most frequent lowercase ASCII words in a text, ordered by
-count descending then word ascending, in the least CPU time.
+Entry for the make.fun bounty above: find the ten most frequent lowercase
+words in the input text (ties broken lexicographically) as fast as possible
+in Node.js, standard library only.
 
-## Approach
+## How it works
 
-`main.ts` (the graded entrypoint) imports `main.mjs`, which:
+- `main.ts` is a one-line shim importing `main.mjs`, so Node runs plain
+  JavaScript without a TypeScript transform of the solver.
+- The input buffer is scanned once with inner whitespace/letter loops.
+- Letters pack 5 bits each (values 1..26): the first six into one int32,
+  the next six into another, so every word of at most 12 letters is
+  identified exactly by that pair - counting is never hash-only.
+- Words of at most 3 letters count in a direct-indexed typed array;
+  4-12 letter words count in a custom open-addressing hash table on typed
+  arrays; longer words count in an exact table verified by native byte
+  comparison against the stored representative.
+- The 10th-place count threshold comes from sorting the exact count
+  distribution; only candidates at or above it are decoded and sorted.
 
-- reads `/input/<id>.in` and writes `/output/<id>.out`
-  (`MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` override the directories;
-  file arguments or stdin/stdout are supported for local checks),
-- counts words of up to 4 letters in lazily allocated direct-address
-  arrays keyed by a base-27 code,
-- counts longer words in an open-addressing hash table whose hash is
-  accumulated during the single scan, always verifying the full word by
-  string equality before incrementing, so hash collisions never merge
-  distinct words,
-- falls back to a native split + `Map` count for texts of very long words,
-  where per-character scanning stops paying off,
-- selects the best ten by insertion (count descending, word ascending),
-  so ties at the 10th place are resolved exactly.
+## How to run
 
-Node.js standard library only.
+The grader runs `node main.ts`; the program reads the only file in
+`/input/` and writes the answer to the matching file in `/output/`,
+one `word count` line per word, highest count first.
